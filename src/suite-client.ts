@@ -347,12 +347,24 @@ export class SuiteClient {
     });
 
     this.socket.onClose((event: any) => {
+      // Identity guard, covering the reconnect scheduling as well as the
+      // join flag: `connect()` disconnects the PREVIOUS socket, and phoenix
+      // delivers that socket's close asynchronously (phoenix.mjs `teardown`
+      // -> `waitForSocketClosed` -> `onConnClose`), i.e. after `connect()`
+      // has installed the replacement and its channel may have joined. A
+      // close from a socket we already threw away must not unjoin the new
+      // channel, and must not schedule a reconnect: that reconnect would
+      // tear down the healthy session, whose own late close would schedule
+      // the next one, looping forever. Compare the emitting socket, not a
+      // client-level flag: `stopped` is reset by the very `connect()` that
+      // replaced this socket, so a stale close would read the new session's
+      // state and pass. `disconnect()` nulls `this.socket`, so a deliberate
+      // disconnect's late close fails this check too.
+      if (this.socket !== socket) return;
       // A closed socket means the channel cannot carry a push, whatever the
       // last join said. Leaving this true is how a reply was pushed into a
       // dead connection and buffered until the reconnect threw it away.
-      // Identity guard: `connect()` disconnects the PREVIOUS socket, whose
-      // close can land after the new channel has joined.
-      if (this.socket === socket) this.channelJoined = false;
+      this.channelJoined = false;
       if (!this.stopped) {
         log(`socket closed (code=${event?.code ?? "?"} reason=${event?.reason || "n/a"})`);
         this.handlers.onDisconnect();
@@ -361,7 +373,10 @@ export class SuiteClient {
     });
 
     this.socket.onError((err: any) => {
-      if (this.socket === socket) this.channelJoined = false;
+      // Same identity guard as onClose: an error from a replaced socket must
+      // not unjoin the new channel or schedule a reconnect.
+      if (this.socket !== socket) return;
+      this.channelJoined = false;
       if (!this.stopped) {
         log(`socket error: ${err?.message ?? err}`);
         this.handlers.onDisconnect();
@@ -792,9 +807,13 @@ export class SuiteClient {
       if (this.channel === channel) this.channelJoined = false;
     });
 
-    this.channel
+    // Join replies are identity-guarded too: a reply for a channel that
+    // `connect()` has already left must not reset the backoff, mark the
+    // replacement joined, or arm a reconnect for it.
+    channel
       .join()
       .receive("ok", () => {
+        if (this.channel !== channel) return;
         log(`joined ${topic}`);
         // Join success — not socket open — is the real "we're back":
         // reset the backoff here so a flaky join doesn't shrink delays.
@@ -807,12 +826,14 @@ export class SuiteClient {
         // crash) previously logged once and left inbound dead forever while
         // the socket looked healthy. Treat it as a disconnect and keep
         // retrying with backoff.
+        if (this.channel !== channel) return;
         this.channelJoined = false;
         log(`failed to join ${topic}: ${JSON.stringify(reason)} — scheduling reconnect`);
         this.handlers.onDisconnect();
         this.scheduleReconnect();
       })
       .receive("timeout", () => {
+        if (this.channel !== channel) return;
         this.channelJoined = false;
         log(`join ${topic} timed out — scheduling reconnect`);
         this.handlers.onDisconnect();

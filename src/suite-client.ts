@@ -316,15 +316,14 @@ export class SuiteClient {
     // Claude session.
     resetHistoryTracking();
 
-    if (this.channel) {
-      try { this.channel.leave(); } catch { /* noop */ }
-      this.channel = null;
-      this.channelJoined = false;
-    }
-    if (this.socket) {
-      try { this.socket.disconnect(); } catch { /* noop */ }
-      this.socket = null;
-    }
+    // Detach FIRST, then tear down. phoenix may deliver the old socket's
+    // close (and the old channel's close) synchronously inside
+    // `disconnect()` / `leave()`: under Bun's ws shim it does, measured with
+    // phoenix 1.8.5. If `this.socket` still pointed at the old socket while
+    // that close ran, the identity guard in onClose would read it as the
+    // current socket and re-arm a reconnect, which tears down the next
+    // session the same way: a join every backoff interval, forever.
+    this.detachAndTearDown();
 
     // Phoenix client needs a WebSocket implementation in Node/Bun
     (globalThis as any).WebSocket = WebSocket;
@@ -348,18 +347,18 @@ export class SuiteClient {
 
     this.socket.onClose((event: any) => {
       // Identity guard, covering the reconnect scheduling as well as the
-      // join flag: `connect()` disconnects the PREVIOUS socket, and phoenix
-      // delivers that socket's close asynchronously (phoenix.mjs `teardown`
-      // -> `waitForSocketClosed` -> `onConnClose`), i.e. after `connect()`
-      // has installed the replacement and its channel may have joined. A
-      // close from a socket we already threw away must not unjoin the new
-      // channel, and must not schedule a reconnect: that reconnect would
-      // tear down the healthy session, whose own late close would schedule
-      // the next one, looping forever. Compare the emitting socket, not a
-      // client-level flag: `stopped` is reset by the very `connect()` that
-      // replaced this socket, so a stale close would read the new session's
-      // state and pass. `disconnect()` nulls `this.socket`, so a deliberate
-      // disconnect's late close fails this check too.
+      // join flag. `connect()` tears down the PREVIOUS socket, and its close
+      // can land synchronously inside `disconnect()` (phoenix under Bun's
+      // ws shim) or on a later tick (phoenix `teardown` ->
+      // `waitForSocketClosed` -> `onConnClose`). Either way it must not
+      // unjoin the new channel or schedule a reconnect: that reconnect
+      // would tear down the healthy session, whose own close would schedule
+      // the next one, looping forever. The guard covers both timings only
+      // because `detachAndTearDown()` clears `this.socket` before calling
+      // `disconnect()`. Compare the emitting socket, not a client-level
+      // flag: `stopped` is reset by the very `connect()` that replaced this
+      // socket, so a stale close would read the new session's state and
+      // pass.
       if (this.socket !== socket) return;
       // A closed socket means the channel cannot carry a push, whatever the
       // last join said. Leaving this true is how a reply was pushed into a
@@ -421,11 +420,22 @@ export class SuiteClient {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
     }
-    this.channel?.leave();
+    this.detachAndTearDown();
+  }
+
+  /**
+   * Clear `this.channel` / `this.socket` BEFORE leaving / disconnecting the
+   * old ones, so any close or error they emit, synchronously inside the call
+   * or on a later tick, fails the identity guards in their handlers.
+   */
+  private detachAndTearDown(): void {
+    const oldChannel = this.channel;
+    const oldSocket = this.socket;
     this.channel = null;
     this.channelJoined = false;
-    this.socket?.disconnect();
     this.socket = null;
+    try { oldChannel?.leave(); } catch { /* noop */ }
+    try { oldSocket?.disconnect(); } catch { /* noop */ }
   }
 
   /**

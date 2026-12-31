@@ -18,6 +18,7 @@ import { join, resolve } from "node:path";
 
 import { ENV_FALLBACKS, readEnv, resetEnvWarnings } from "../src/env.ts";
 import { resolveBuild } from "../src/build-identity.ts";
+import type { AttentionPayload } from "../src/suite-client.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const INDEX = join(REPO_ROOT, "src", "index.ts");
@@ -28,9 +29,39 @@ afterAll(() => {
   for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
 });
 
+// What Claude Code sends: the handshake, one permission request, and a ping
+// whose answer proves that the request before it was read.
+const MCP_SESSION = [
+  {
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "probe", version: "0" },
+    },
+  },
+  { method: "notifications/initialized" },
+  {
+    method: "notifications/claude/channel/permission_request",
+    params: {
+      request_id: "abcde",
+      tool_name: "Bash",
+      description: "SECRET-DESCRIPTION",
+      input_preview: "SECRET-PREVIEW",
+    },
+  },
+  { id: 2, method: "ping" },
+]
+  .map((m) => JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n")
+  .join("");
+
+const VERDICT = "notifications/claude/channel/permission";
+
 type ProbeRecord = {
   sockets: Array<{ url: string; params: { runtime_id?: string; token?: string } }>;
   joins: Array<{ topic: string; client_info: Record<string, unknown> }>;
+  pushes: Array<{ event: string; payload: Record<string, unknown> }>;
 };
 
 type ProbeRun = {
@@ -41,7 +72,7 @@ type ProbeRun = {
 };
 
 /** Run src/index.ts with ONLY the given BURROW_/SUITE_ names in its env. */
-function runIndex(vars: Record<string, string>): ProbeRun {
+function runIndex(vars: Record<string, string>, frames?: AttentionPayload[]): ProbeRun {
   const dir = mkdtempSync(join(tmpdir(), "burrow-env-probe-"));
   tempDirs.push(dir);
   const out = join(dir, "record.json");
@@ -54,8 +85,9 @@ function runIndex(vars: Record<string, string>): ProbeRun {
     env[k] = v;
   }
   Object.assign(env, vars, { PROBE_OUT: out });
+  if (frames) env.PROBE_FRAMES = JSON.stringify(frames);
 
-  const proc = Bun.spawnSync([process.execPath, PROBE, INDEX], { env, cwd: tmpdir(), stdin: "ignore" });
+  const proc = Bun.spawnSync([process.execPath, PROBE, INDEX], { env, cwd: tmpdir(), stdin: frames ? Buffer.from(MCP_SESSION) : "ignore" });
   return {
     exitCode: proc.exitCode,
     stdout: Buffer.from(proc.stdout),
@@ -198,6 +230,72 @@ describe("src/index.ts env resolution, end to end", () => {
     expect(ci.product).toBe("claude_channel");
     expect(ci.features).toEqual(["system_event_prompt", "attention_ack"]);
   });
+});
+
+describe("the permission relay, through the real entry point", () => {
+  const frame = (space_id: string, space_shared: boolean, content: string): AttentionPayload => ({
+    signal: { reason: "mention", space_id, space_shared, from_other_install: false },
+    message: { content, author: "Pat", author_type: "user" },
+  });
+  // The last frame is a local mention in a shared channel.
+  const FRAMES = [
+    frame("space-unshared", false, "hello"),
+    frame("space-unshared", false, "yes fghjk"),
+    frame("space-shared", true, "hello again"),
+  ];
+
+  function runRelay(value?: string) {
+    const run = runIndex(
+      {
+        BURROW_URL: "ws://new.invalid/runtime/ws",
+        BURROW_RUNTIME_ID: "rt-new",
+        BURROW_TOKEN: "tok-new",
+        ...(value === undefined ? {} : { BURROW_ALLOW_PERMISSION_RELAY: value }),
+      },
+      FRAMES,
+    );
+    expect(run.exitCode).toBe(0);
+    const sent = run.stdout
+      .toString()
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    // POSITIVE CONTROL: the session ran, read the request and delivered frames.
+    expect(sent.some((m) => m.id === 2)).toBe(true);
+    expect(sent.some((m) => m.method === "notifications/claude/channel")).toBe(true);
+
+    return {
+      posted: run.record!.pushes.filter((p) => p.event === "reply").map((p) => p.payload),
+      verdicts: sent.filter((m) => m.method === VERDICT).map((m) => m.params),
+      declared: Object.keys(sent.find((m) => m.id === 1).result.capabilities.experimental),
+      stderr: run.stderr,
+    };
+  }
+
+  test("the relay is off unless the value is 1", () => {
+    for (const value of [undefined, "", "0", "true", "yes", "11", " 1"]) {
+      const { posted, verdicts, declared } = runRelay(value);
+      expect({ value, posted, verdicts, declared }).toEqual({
+        value,
+        posted: [],
+        verdicts: [],
+        declared: ["claude/channel"],
+      });
+    }
+
+    const on = runRelay("1");
+    expect(on.declared).toEqual(["claude/channel", "claude/channel/permission"]);
+    expect(on.verdicts).toEqual([{ request_id: "fghjk", behavior: "allow" }]);
+    // One request, marked, in the unshared space.
+    expect(on.posted).toEqual([
+      {
+        space_id: "space-unshared",
+        content: expect.stringContaining('Reply "yes abcde"'),
+        permission_request: true,
+      },
+    ]);
+    expect(on.stderr).not.toContain("SECRET");
+  }, 30_000);
 });
 
 describe("(e) build resolution order", () => {

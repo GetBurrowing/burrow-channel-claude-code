@@ -103,6 +103,14 @@ export interface AttentionPayload {
   signal: {
     reason: string;
     space_id?: string;
+    // Both from core since task 01a2caea; an older core sends neither.
+    // `space_shared` (whether the channel named by `space_id` is shared with
+    // another install) comes with every top-level `space_id`, and is `true`
+    // when core could not find out. `from_other_install` (whether another
+    // install wrote the message) comes only with a chat message, so a task
+    // router frame from a new core lacks it too.
+    space_shared?: boolean;
+    from_other_install?: boolean;
     task_id?: string;
     // Core lifts these to the root alongside `prompt` — `agent_responder.ex`
     // (`build_system_event_signal/2`) copies the responsibility's correlation
@@ -139,7 +147,7 @@ export interface AttentionPayload {
   // OPTIONAL. Typing this as required is why the client assumed it existed
   // and read `message.content` unconditionally, which made every
   // responsibility dispatch arrive as an empty <channel> tag.
-  message?: { content: string; author: string; author_id?: string };
+  message?: { content: string; author: string; author_id?: string; author_type?: string | null };
   history?: Array<{ content: string; author: string; role?: string }>;
   context?: Record<string, unknown>;
 }
@@ -222,6 +230,8 @@ const REPLY_JOIN_WAIT_MS = 15_000;
 export interface ReplyError {
   error?: string;
   recoverable?: boolean;
+  /** Why, for a caller to act on, e.g. `space_shared`. Not every refusal has one. */
+  code?: string;
   [key: string]: unknown;
 }
 
@@ -457,6 +467,21 @@ export class SuiteClient {
   }
 
   /**
+   * Post an agent's permission request: a reply marked `permission_request`.
+   * Core refuses it with code `space_shared` in a channel shared with another
+   * install, and never sends it to one; an older core ignores the key. Only
+   * the permission relay calls this. The reply tools can't set the mark:
+   * `replyExtrasPayload` passes on nothing but the two annotations.
+   */
+  sendPermissionRequest(spaceId: string, content: string): Promise<ReplyOk> {
+    return this.pushAcked("reply", spaceId, {
+      space_id: spaceId,
+      content,
+      permission_request: true,
+    });
+  }
+
+  /**
    * Push a persisted-message event and resolve ONLY on the server's ack that
    * names the created message.
    *
@@ -506,8 +531,9 @@ export class SuiteClient {
         .receive("error", (err: ReplyError) => {
           const error = new Error(
             err?.error ?? `reply to space ${spaceId} was refused by Burrow`,
-          ) as Error & { recoverable?: boolean };
+          ) as Error & { recoverable?: boolean; code?: string };
           error.recoverable = err?.recoverable ?? false;
+          if (typeof err?.code === "string") error.code = err.code;
           reject(error);
         })
         .receive("timeout", () => {

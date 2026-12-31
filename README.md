@@ -136,7 +136,7 @@ the plugin is vendored inside another repository) `build` is omitted and
 | Typing indicator          | ✅     | `burrow_typing` tool                                                   |
 | Reply chunks              | ✅     | `burrow_reply_chunk` tool — cumulative-text progressive reveal          |
 | Reply annotations         | ✅     | Optional `in_reply_to_message_id` + `context` on the reply tools      |
-| Permission relay          | ✅     | Opt-in via `BURROW_ALLOW_PERMISSION_RELAY=1`                           |
+| Permission relay          | ✅     | Opt-in via `BURROW_ALLOW_PERMISSION_RELAY=1`; never in a shared channel |
 | Presence                  | ✅     | Tracked by Burrow via the WebSocket connection                         |
 | Deduped messages          | ✅     | ~1s window to prevent double-delivery                                 |
 | Meeting transcripts       | ✅     | `meeting_transcript` frames posted with `reason="meeting_transcript"`  |
@@ -221,8 +221,8 @@ the task runs with its own context.
 
 ## Permission relay
 
-When `BURROW_ALLOW_PERMISSION_RELAY=1`, tool-approval prompts from Claude
-Code are forwarded into the active Burrow space as:
+Off by default. When `BURROW_ALLOW_PERMISSION_RELAY` is exactly `1`,
+tool-approval prompts from Claude Code are posted into a Burrow space as:
 
 > Claude wants to run `Bash`: list files in cwd
 >
@@ -232,6 +232,34 @@ Anyone with write access to the space can answer. Enable only when you trust
 every participant with that authority. The local terminal dialog stays open
 so you can still answer there — first verdict to arrive wins.
 
+**Where a request goes.** To the space the agent was last addressed in that is
+not shared with another install. A request names a tool and what it is about to
+do, and everyone in a shared channel reads it, the other install's people
+included. So:
+
+- a message from another install never changes where requests go;
+- a shared channel is never chosen, not even after a local mention there;
+- if Burrow refuses because the channel has been shared in the meantime, the
+  request goes to the previous unshared space. After any other failure, a
+  timeout for example, it is not sent again, since it may have been posted;
+- with no unshared space nothing is posted. Answer in the terminal.
+
+The choice is kept in memory, so after a restart nothing is posted until the
+agent is addressed in an unshared space.
+
+**Who can answer.** A `yes` or `no` from another install is never passed on as
+an answer. It arrives as an ordinary message.
+
+**With an older Burrow** that doesn't say whether a channel is shared, the
+plugin recognises another install's message by the wrapper Burrow puts around
+it. Such a message neither moves requests nor answers them, and its channel
+stays out from then on. What the plugin can **not** know there: a local mention
+in a shared channel still moves requests to it if no message from the other
+install has arrived since the plugin started, and a channel shared later is not
+noticed. Until Burrow **and** this plugin are updated and the agent has been
+restarted, do not combine the relay with the channel setting "People and
+agents".
+
 ## Security model
 
 - The plugin authenticates to Burrow with the federation `runtime_id` + `token`
@@ -240,8 +268,8 @@ so you can still answer there — first verdict to arrive wins.
 - There is no additional sender allowlist: the Burrow WebSocket connection is
   the trust boundary. Burrow's own access control decides which spaces/messages
   reach your runtime.
-- For permission relay, the trust boundary is every Burrow participant in the
-  active space. Opt in deliberately.
+- For permission relay, the trust boundary is everyone in the space the request
+  is posted to. Opt in deliberately.
 
 ## License
 

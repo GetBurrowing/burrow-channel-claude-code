@@ -91,13 +91,18 @@
 // reach what reads it is the exact defect class this task is the fourth
 // instance of.
 //
-// ANTI-VACUITY NOTE ON THE HARNESS ITSELF. Every `pinnedSpaces` assertion in
+// SINCE TASK 01a2caea the pin of row 4 is `PermissionSpaces.observe` in
+// `src/permission-space.ts`, and the four assertions read its `candidates()`
+// instead of the `pinnedSpaces` array of a callback. Row 4 was measured again
+// there: 231 pass / **3 fail**, two of them in this file.
+//
+// ANTI-VACUITY NOTE ON THE HARNESS ITSELF. Every `candidates()` assertion in
 // this file is NEGATIVE (`toEqual([])`), which is the shape that passes when
 // the callback is never wired and no pin could ever have been recorded. Row 4
 // discharges that: under it the same spy collects `["background-space"]`, so
 // the empty arrays elsewhere are a measured absence rather than an inert one.
 // `captureWithPermissionSpy()` deliberately does NOT wire the callback itself —
-// each call site passes `setActivePermissionSpace` explicitly, so a test that
+// each call site passes `permissionSpaces` explicitly, so a test that
 // forgets it fails loudly rather than reading as a green negative.
 //
 // `tsc` DOES NOT FLAG DEAD CODE HERE: under row 6, `describeBodylessDispatch`
@@ -113,6 +118,7 @@ import {
   type AttentionNotification,
   type NotifyFn,
 } from "../src/attention.ts";
+import { PermissionSpaces } from "../src/permission-space.ts";
 import type { AttentionPayload } from "../src/suite-client.ts";
 import { BARE_ENVELOPE, FULL_ENVELOPE, bareEnvelope, fullEnvelope } from "./fixtures/index.ts";
 
@@ -302,11 +308,10 @@ function systemEvent(signal: Partial<AttentionPayload["signal"]>): AttentionPayl
 function captureWithPermissionSpy(): {
   notify: NotifyFn;
   calls: AttentionNotification[];
-  pinnedSpaces: string[];
+  permissionSpaces: PermissionSpaces;
 } {
   const { notify, calls } = captureNotifications();
-  const pinnedSpaces: string[] = [];
-  return { notify, calls, pinnedSpaces };
+  return { notify, calls, permissionSpaces: new PermissionSpaces() };
 }
 
 // PART A — THE space_id ASYMMETRY.
@@ -333,17 +338,14 @@ describe("system_event envelope — the space_id asymmetry", () => {
   // "no addressable space" and "space is blank" are different states, and only
   // the first lets a reader fall back to some other route.
   test("the handler does not invent a space, and pins no permission space", async () => {
-    const { notify, calls, pinnedSpaces } = captureWithPermissionSpy();
-    const emit = makeEmitAttention({
-      notify,
-      setActivePermissionSpace: (sid) => pinnedSpaces.push(sid),
-    });
+    const { notify, calls, permissionSpaces } = captureWithPermissionSpy();
+    const emit = makeEmitAttention({ notify, permissionSpaces });
 
     await emit(fullEnvelope());
 
     const meta = calls[0]!.params.meta as Record<string, string>;
     expect("space_id" in meta).toBe(false);
-    expect(pinnedSpaces).toEqual([]);
+    expect(permissionSpaces.candidates()).toEqual([]);
   });
 
   // THE DISCRIMINATING CASE, and both halves belong in one test: stating them
@@ -351,17 +353,14 @@ describe("system_event envelope — the space_id asymmetry", () => {
   // facts that happen to coexist. Split them and a refactor can satisfy each
   // separately while destroying the relationship between them.
   test("a metadata-only space becomes the reply target but NOT the permission space", async () => {
-    const { notify, calls, pinnedSpaces } = captureWithPermissionSpy();
-    const emit = makeEmitAttention({
-      notify,
-      setActivePermissionSpace: (sid) => pinnedSpaces.push(sid),
-    });
+    const { notify, calls, permissionSpaces } = captureWithPermissionSpy();
+    const emit = makeEmitAttention({ notify, permissionSpaces });
 
     await emit(systemEvent({ metadata: { space_id: "background-space" } }));
 
     const meta = calls[0]!.params.meta as Record<string, string>;
     expect(meta.space_id).toBe("background-space");
-    expect(pinnedSpaces).toEqual([]);
+    expect(permissionSpaces.candidates()).toEqual([]);
   });
 });
 
@@ -478,11 +477,8 @@ describe("system_event envelope — correlation ids resolve root-first", () => {
   // consistent" refactor. Part A pins the asymmetry; this pins that Part B
   // did not quietly break it.
   test("the root-first rule leaves the permission pin alone", async () => {
-    const { notify, calls, pinnedSpaces } = captureWithPermissionSpy();
-    const emit = makeEmitAttention({
-      notify,
-      setActivePermissionSpace: (sid) => pinnedSpaces.push(sid),
-    });
+    const { notify, calls, permissionSpaces } = captureWithPermissionSpy();
+    const emit = makeEmitAttention({ notify, permissionSpaces });
 
     await emit(
       systemEvent({
@@ -497,7 +493,7 @@ describe("system_event envelope — correlation ids resolve root-first", () => {
     expect(meta.plan_id).toBe("ROOT-plan");
     expect(meta.stage_id).toBe("META-stage");
     expect(meta.space_id).toBe("background-space");
-    expect(pinnedSpaces).toEqual([]);
+    expect(permissionSpaces.candidates()).toEqual([]);
   });
 });
 
@@ -610,11 +606,8 @@ describe("system_event envelope — the promptless dispatch carries a legible bo
   // are ABSENT — not blank — stops a future `meta` change from inventing
   // placeholders for IDS the way this stage invented one for the BODY.
   test("no space is invented, and no correlation ids are invented either", async () => {
-    const { notify, calls, pinnedSpaces } = captureWithPermissionSpy();
-    const emit = makeEmitAttention({
-      notify,
-      setActivePermissionSpace: (sid) => pinnedSpaces.push(sid),
-    });
+    const { notify, calls, permissionSpaces } = captureWithPermissionSpy();
+    const emit = makeEmitAttention({ notify, permissionSpaces });
 
     await emit(bareEnvelope());
 
@@ -622,7 +615,7 @@ describe("system_event envelope — the promptless dispatch carries a legible bo
     expect("space_id" in meta).toBe(false);
     expect("task_id" in meta).toBe(false);
     expect("plan_id" in meta).toBe(false);
-    expect(pinnedSpaces).toEqual([]);
+    expect(permissionSpaces.candidates()).toEqual([]);
   });
 
   // THE REGRESSION GUARD, and the reason the substitution sits AFTER the drop

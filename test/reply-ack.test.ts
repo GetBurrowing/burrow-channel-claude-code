@@ -257,3 +257,46 @@ describe("replyResult maps the ack onto an MCP tool result", () => {
     expect(result.content[0]!.text).toContain("msg-789");
   });
 });
+
+describe("sendPermissionRequest", () => {
+  test("pushes a marked reply, and a refusal keeps core's code", async () => {
+    const { client, channel } = joinedClient();
+    const pending = client.sendPermissionRequest(SPACE, "May I?");
+    expect(channel.lastEvent).toBe("reply");
+    expect(channel.lastPayload).toEqual({
+      space_id: SPACE,
+      content: "May I?",
+      permission_request: true,
+    });
+
+    channel.lastPush!.trigger("error", {
+      error: "Permission requests are not posted here.",
+      code: "space_shared",
+      recoverable: false,
+    });
+    const err = await pending.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).toMatchObject({ code: "space_shared", recoverable: false });
+  });
+
+  test("the reply tools never set the mark, even when a caller passes it", async () => {
+    const { client, channel } = joinedClient();
+    const { callTool } = await import("../src/tools.ts");
+    const args = { space_id: SPACE, content: "hi", permission_request: true };
+
+    for (const [tool, extra] of [
+      ["burrow_reply", {}],
+      ["burrow_reply_with_media", { attachments: [{ filename: "a.txt", content_type: "text/plain", data: "aGk=" }] }],
+      ["burrow_reply_chunk", { chunk_id: "c1", text: "hi", done: true }],
+    ] as const) {
+      const before = channel.pushes.length;
+      const result = callTool(client, tool, { ...args, ...extra });
+      await Promise.resolve();
+      // POSITIVE CONTROL: the tool did push.
+      expect(channel.pushes.length).toBeGreaterThan(before);
+      expect(channel.lastPayload).not.toHaveProperty("permission_request");
+      channel.lastPush!.trigger("ok", { message_id: "m1" });
+      await result;
+    }
+  });
+});

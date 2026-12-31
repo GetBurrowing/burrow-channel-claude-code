@@ -1,3 +1,4 @@
+import { isFromOtherInstall, type PermissionSpaces } from "./permission-space.ts";
 import type { AttentionPayload } from "./suite-client.ts";
 
 // ── History injection ──────────────────────────────────────────────────────
@@ -44,9 +45,9 @@ export type NotifyFn = (notification: AttentionNotification) => void | Promise<v
 export interface EmitAttentionOptions {
   notify: NotifyFn;
   allowPermissionRelay?: boolean;
-  // Setter called when an attention pins (or updates) the active permission
-  // space. Kept as a callback so `index.ts` can own the mutable state.
-  setActivePermissionSpace?: (spaceId: string) => void;
+  // Told about every frame, so it knows where permission requests may go.
+  // Passed in so `index.ts` can own the mutable state.
+  permissionSpaces?: PermissionSpaces;
 }
 
 // Burrow chat replies that match this shape are forwarded as permission
@@ -160,16 +161,17 @@ function describeBodylessDispatch(meta: Record<string, string>): string {
  * booting the MCP server / Phoenix socket.
  */
 export function makeEmitAttention(opts: EmitAttentionOptions): (payload: AttentionPayload) => Promise<void> {
-  const { notify, allowPermissionRelay = false, setActivePermissionSpace } = opts;
+  const { notify, allowPermissionRelay = false, permissionSpaces } = opts;
 
   return async function emitAttention(payload: AttentionPayload): Promise<void> {
-    // Read from the top level ONLY, not from `signal.metadata`. A background
-    // responsibility dispatch naming a space in its metadata must not re-pin
-    // where a pending permission prompt gets answered — that would silently
-    // move an approval to a space the human isn't watching. `meta.space_id`
-    // below is resolved more permissively, because replying is safe.
+    // Reads the space from the top level ONLY, not from `signal.metadata`. A
+    // background responsibility dispatch naming a space in its metadata must
+    // not re-pin where a pending permission prompt gets answered — that would
+    // silently move an approval to a space the human isn't watching.
+    // `meta.space_id` below is resolved more permissively, because replying is
+    // safe.
+    permissionSpaces?.observe(payload);
     const spaceId = payload.signal?.space_id;
-    if (spaceId && setActivePermissionSpace) setActivePermissionSpace(spaceId);
 
     // Chat attentions carry `message.content`. Responsibility dispatches
     // (`reason: "system_event"` — design steps, architecture reviews, memory
@@ -178,7 +180,10 @@ export function makeEmitAttention(opts: EmitAttentionOptions): (payload: Attenti
     // first is why those arrived as empty <channel> tags and looked like
     // housekeeping noise.
     const text = payload.message?.content ?? payload.signal?.prompt ?? "";
-    const maybeVerdict = allowPermissionRelay ? PERMISSION_REPLY_RE.exec(text) : null;
+    // Another install can never approve or deny, whatever its message says: it
+    // goes on as an ordinary message.
+    const maybeVerdict =
+      allowPermissionRelay && !isFromOtherInstall(payload) ? PERMISSION_REPLY_RE.exec(text) : null;
 
     if (maybeVerdict) {
       await notify({

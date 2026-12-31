@@ -9,6 +9,7 @@ import { z } from "zod";
 
 import { SuiteClient } from "./suite-client.ts";
 import { makeEmitAttention } from "./attention.ts";
+import { PermissionSpaces, postPermissionRequest } from "./permission-space.ts";
 import { callTool, REPLY_EXTRAS_INSTRUCTION, TOOL_DEFINITIONS } from "./tools.ts";
 import { makeMeetingTranscriptEmitter } from "./meeting-transcript.ts";
 import { LOG_PREFIX, readEnv } from "./env.ts";
@@ -87,17 +88,20 @@ const PermissionRequestSchema = z.object({
   }),
 });
 
-// Tracks the space we'd route permission prompts back to. The first attention
-// event pins it; subsequent attention updates it. v1 is single-space-at-a-time.
-let activePermissionSpace: string | null = null;
+// Which spaces a request may be posted to: never one shared with another
+// install (src/permission-space.ts).
+const permissionSpaces = new PermissionSpaces();
 
 if (ALLOW_PERMISSION_RELAY) {
   mcp.setNotificationHandler(PermissionRequestSchema, async ({ params }) => {
-    if (!activePermissionSpace) return;
     const prompt =
       `Claude wants to run ${params.tool_name}: ${params.description}\n\n` +
       `Reply "yes ${params.request_id}" or "no ${params.request_id}" to approve or deny.`;
-    suite.sendReply(activePermissionSpace, prompt);
+    await postPermissionRequest(
+      permissionSpaces,
+      (spaceId) => suite.sendPermissionRequest(spaceId, prompt),
+      (line) => console.error(`${LOG_PREFIX} ${line}`),
+    );
   });
 }
 
@@ -106,9 +110,7 @@ if (ALLOW_PERMISSION_RELAY) {
 const emitAttention = makeEmitAttention({
   notify: (n) => mcp.notification(n),
   allowPermissionRelay: ALLOW_PERMISSION_RELAY,
-  setActivePermissionSpace: (spaceId) => {
-    activePermissionSpace = spaceId;
-  },
+  permissionSpaces,
 });
 
 // ── Meeting transcript bridge ──────────────────────────────────────────────
